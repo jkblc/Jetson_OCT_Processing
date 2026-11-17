@@ -26,8 +26,8 @@ Output, by default beside the raw file:
 
 | File | What it is |
 |---|---|
-| `oct_output/<name>.tiff` | float32 log10 magnitude, one page per frame, 1024 × 2048 (depth × A-lines) |
-| `oct_output/<name>_settings.json` | the raw file, calibration, C2/C3 and background setting used |
+| `oct_output/<name>.tiff` | float32 log10 magnitude, one page per frame, depth × A-lines (1024 × 2048 for the fixed format) |
+| `oct_output/<name>_settings.json` | the raw file, calibration, C2/C3, background setting, dimensions and capture JSON used |
 
 **Subtract background** removes the part of the spectrum common to every
 A-line (fixed-pattern stripes and the haze at the top of the image). Turn it
@@ -76,10 +76,28 @@ Add `cupy-cuda12x` (or the package for your CUDA) to use an NVIDIA GPU.
 | `app.py` | the window |
 | `recon.py` | the reconstruction and the stack writer; no display needed |
 | `dispersion_tuning.py` | the auto-tune search |
-| `Lin_loc.mat` | wavelength calibration |
+| `Lin_loc.mat` | wavelength calibration, used when the capture names none that is here |
 | `test_recon.py` | checks on synthetic data: `python test_recon.py` |
 | `jetson/` | `jetson/install.sh` and the launcher it installs |
 
-The acquisition format is fixed in `recon.py`: 2048 spectral samples × 2048
-A-lines per frame, `uint16`, frames one after another. The frame count comes
-from the file's size.
+## The raw file's layout
+
+The app reads the JSON that oct-engine saves beside each capture
+(`<name>.json`, `<name>.raw.json`, or any JSON in the folder whose
+`raw_filename` names the raw file) and takes from it:
+
+- the spectral samples per A-line, the active A-lines per B-scan, and the
+  number of B-scans (`total_b_scans`)
+- the storage type (`raw_storage_type`)
+- the lead-in and flyback A-lines, which are cut off when `saved_lead_in` or
+  `saved_flyback` is true (saved order assumed: lead-in, active, flyback)
+- the calibration (`calibration_path`), when that file exists on this machine.
+  A `.csv` calibration is read by its first column of increasing or decreasing
+  wavelengths, in nm, µm or m. Its length must match the spectral samples.
+
+A file shorter than the capture its JSON describes (a stopped acquisition)
+gives the whole frames it holds. The TIFF is (spectral samples / 2) deep ×
+active A-lines wide. The status bar says where the dimensions came from.
+
+With no JSON, the old fixed format is assumed: 2048 spectral samples × 2048
+A-lines per frame, `uint16`, the frame count from the file's size.

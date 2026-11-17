@@ -11,10 +11,12 @@ window over this module; nothing here needs a display.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
@@ -92,7 +94,51 @@ BUTTER_N, BUTTER_CUTOFF = 3, 0.05
 LOG_RANGE         : Tuple[float, float] = (1, 4)
 
 
+def _wavelength_in_metres(v: np.ndarray) -> Optional[np.ndarray]:
+    """`v` in metres if it reads as a monotonic wavelength in nm, µm or m; else None."""
+    v = np.asarray(v, np.float64)
+    if v.size < 100 or not np.all(np.isfinite(v)):
+        return None
+    d = np.diff(v)
+    if not (np.all(d > 0) or np.all(d < 0)):
+        return None
+    for scale, lo, hi in ((1e-9, 200.0, 3000.0), (1e-6, 0.2, 3.0), (1.0, 2e-7, 3e-6)):
+        if lo <= v.min() and v.max() <= hi:
+            return v * scale
+    return None
+
+
+def load_wavelength_csv(path: str | Path) -> np.ndarray:
+    """The wavelength column of a CSV/text calibration, in metres.
+
+    Header rows and an index column are skipped: the first column that is
+    strictly monotonic and in the range of a wavelength (nm, µm or m) is used.
+    """
+    rows = []
+    for line in Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        cells = [c for c in line.replace(";", ",").replace("\t", ",").replace(" ", ",").split(",") if c]
+        try:
+            rows.append([float(c) for c in cells])
+        except ValueError:
+            continue                                     # a header or comment line
+    if not rows:
+        raise UnusableFile(f"{Path(path).name}: no numbers found in the calibration file")
+    width = max(len(r) for r in rows)
+    rows = [r for r in rows if len(r) == width]
+    table = np.asarray(rows, np.float64)
+    if width == 1 or table.shape[0] == 1:                # one column, or one long row
+        table = table.reshape(-1, 1)
+    for col in range(table.shape[1]):
+        wl = _wavelength_in_metres(table[:, col])
+        if wl is not None:
+            return wl
+    raise UnusableFile(f"{Path(path).name}: no column of it reads as wavelengths "
+                       "(monotonic, in nm, µm or m)")
+
+
 def load_wavelength(path: str | Path, column: int = 1) -> np.ndarray:
+    if Path(path).suffix.lower() in (".csv", ".txt", ".tsv"):
+        return load_wavelength_csv(path)
     mat = scipy.io.loadmat(path, squeeze_me=True,
                            struct_as_record=False, simplify_cells=True)
     def _v(a: np.ndarray) -> np.ndarray:
@@ -137,21 +183,142 @@ def linear_freq_grid(wl: np.ndarray) -> np.ndarray:
         f = f[::-1]
     return np.linspace(f[0], f[-1], len(f))
 
-def open_cube(path: str | Path, k: int, a: int) -> Tuple[np.ndarray, int]:
+# ──────────────────────────────────────────────────────────────────────────────
+# The raw file's layout, from the JSON the acquisition engine saves beside it
+# ──────────────────────────────────────────────────────────────────────────────
+SIDECAR_FORMAT = "oct-engine-raw-capture"
+
+
+@dataclass(frozen=True)
+class RawLayout:
+    """How a raw file is laid out: what open_cube needs to read it.
+
+    The default is the fixed format used before captures carried a JSON
+    sidecar: NUM_K × NUM_A uint16 frames, the count from the file's size.
+    """
+    spectral: int = NUM_K               # spectral samples per A-line
+    a_lines: int = NUM_A                # active A-lines per B-scan, as processed
+    stored_a_lines: int = NUM_A         # A-lines per B-scan in the file
+    first_a_line: int = 0               # where the active ones start (after a saved lead-in)
+    dtype: str = "uint16"
+    frames: Optional[int] = None        # B-scans the capture says it holds
+    sidecar: Optional[Path] = None      # the JSON this came from, if any
+    metadata: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def calibration(self) -> Optional[Path]:
+        """The calibration file the capture names, when it exists here."""
+        p = self.metadata.get("calibration_path")
+        return Path(p) if p and Path(p).is_file() else None
+
+
+def find_sidecar(raw: str | Path) -> Optional[Path]:
+    """The JSON saved beside `raw`: <stem>.json or <name>.json, or any JSON in
+    the folder whose raw_filename names it."""
+    raw = Path(raw)
+    for candidate in (raw.with_suffix(".json"), raw.with_name(raw.name + ".json")):
+        if candidate.is_file():
+            return candidate
+    for candidate in sorted(raw.parent.glob("*.json")):
+        try:
+            meta = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get("raw_filename") == raw.name:
+            return candidate
+    return None
+
+
+def layout_from_metadata(meta: dict, sidecar: Optional[Path] = None) -> RawLayout:
+    """A RawLayout from an oct-engine capture's JSON. Refuses, in plain words,
+    a JSON that is not one or describes a layout this reader does not handle."""
+    name = sidecar.name if sidecar else "The capture JSON"
+    if meta.get("format") != SIDECAR_FORMAT:
+        raise UnusableFile(f"{name} is not an {SIDECAR_FORMAT} file (format: {meta.get('format')!r})")
+    if int(meta.get("format_version", 1)) > 1:
+        raise UnusableFile(f"{name} is format version {meta['format_version']}; this reader knows version 1")
+
+    def need(key) -> int:
+        try:
+            value = int(meta[key])
+        except (KeyError, TypeError, ValueError):
+            raise UnusableFile(f"{name} has no usable {key!r}") from None
+        if value < 1 and key not in ("lead_in_samples", "flyback_a_lines"):
+            raise UnusableFile(f"{name}: {key} is {value}")
+        return value
+
+    # The file holds, fastest first: spectral samples, A-lines, B-scans.
+    order = [s.strip() for s in str(meta.get("layout", "")).split(",")]
+    if order[-2:] != ["active_a_line", "spectral_sample"]:
+        raise UnusableFile(f"{name}: layout {meta.get('layout')!r} is not one this reader handles "
+                           "(it needs A-lines of contiguous spectral samples)")
+
+    k, a = need("spectral_samples_per_a_line"), need("active_a_lines_per_b_scan")
+    lead = need("lead_in_samples") if meta.get("saved_lead_in") else 0
+    flyback = need("flyback_a_lines") if meta.get("saved_flyback") else 0
+    stored = lead + a + flyback          # saved order assumed: lead-in, active, flyback
+    physical = meta.get("physical_a_lines_per_camera_frame")
+    if lead and flyback and physical is not None and int(physical) != stored:
+        raise UnusableFile(f"{name}: lead-in + active + flyback = {stored} A-lines, "
+                           f"but physical_a_lines_per_camera_frame is {physical}")
+
+    try:
+        dtype = np.dtype(str(meta.get("raw_storage_type", "uint16"))).name
+    except TypeError:
+        raise UnusableFile(f"{name}: raw_storage_type {meta.get('raw_storage_type')!r} is not a known type") from None
+
+    frames = meta.get("total_b_scans")
+    if frames is None and meta.get("volumes") and meta.get("b_scans_per_volume"):
+        frames = int(meta["volumes"]) * int(meta["b_scans_per_volume"])
+    return RawLayout(spectral=k, a_lines=a, stored_a_lines=stored, first_a_line=lead, dtype=dtype,
+                     frames=int(frames) if frames is not None else None,
+                     sidecar=sidecar, metadata=dict(meta))
+
+
+def read_layout(raw: str | Path) -> RawLayout:
+    """The layout of `raw`: from its JSON sidecar when there is one, else the default."""
+    sidecar = find_sidecar(raw)
+    if sidecar is None:
+        return RawLayout()
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise UnusableFile(f"{sidecar.name} could not be read as JSON: {e}") from None
+    if not isinstance(meta, dict):
+        raise UnusableFile(f"{sidecar.name} is not a JSON object")
+    return layout_from_metadata(meta, sidecar)
+
+
+def open_cube(path: str | Path, layout: RawLayout = RawLayout()) -> Tuple[np.ndarray, int]:
     """Memory-map the raw cube: frames are read from disk as they are used.
 
     Replaces reading the whole file up front (2 GB for 250 frames), so the
     tuner starts as soon as the one frame it needs is in, and memory holds a
     frame or two rather than the whole acquisition. Frame t of an F-ordered
     (k, a, n) cube is one contiguous block of the file, so each read is a
-    single sequential ~8 MB read.
+    single sequential read.
+
+    The cube returned is (spectral, active A-lines, frames): a saved lead-in
+    and flyback are cut off here. With a sidecar, a file shorter than the
+    capture it describes (a stopped acquisition) gives the whole frames it
+    holds, and anything after the last frame it describes is ignored.
     """
-    n_values = Path(path).stat().st_size // np.dtype(np.uint16).itemsize
-    per = k * a
-    if n_values % per:
-        raise UnusableFile(f"{path}: its size is not a whole number of {k} × {a} frames")
+    k, stored = layout.spectral, layout.stored_a_lines
+    dtype = np.dtype(layout.dtype)
+    per = k * stored
+    n_values = Path(path).stat().st_size // dtype.itemsize
     n = n_values // per
-    return np.memmap(path, dtype=np.uint16, mode="r", shape=(k, a, n), order="F"), n
+    if layout.frames is None:
+        if n_values % per:
+            raise UnusableFile(f"{path}: its size is not a whole number of {k} × {stored} frames")
+    else:
+        n = min(n, layout.frames)
+    if n < 1:
+        raise UnusableFile(f"{path}: it does not hold one whole {k} × {stored} {dtype.name} frame")
+    cube = np.memmap(path, dtype=dtype, mode="r", shape=(k, stored, n), order="F")
+    if stored != layout.a_lines:
+        cube = cube[:, layout.first_a_line:layout.first_a_line + layout.a_lines, :]
+    return cube, n
 
 def load_frame(cube: np.ndarray, idx: int) -> np.ndarray:
     """Read one frame off the memory map into memory, in row (C) order.
@@ -231,13 +398,19 @@ class Reconstructor:
         self.to_host = getattr(xp, "asnumpy", np.asarray)
         self.threads = 1 if self.on_gpu else max(1, threads or os.cpu_count() or 1)
         self._pool = ThreadPoolExecutor(self.threads) if self.threads > 1 else None
+        # The spectral length comes from the calibration: one wavelength per
+        # spectral sample. The FFT is that long and half of it is kept.
+        self.k = int(np.asarray(wl).size)
+        self.n_fft = self.k
+        self.n_depth = self.n_fft // 2
+        n_fft = self.n_fft
         if self.on_gpu:
-            self._fft = lambda a: xp.fft.fft(a, N_FFT, axis=0)
+            self._fft = lambda a: xp.fft.fft(a, n_fft, axis=0)
         else:
             # One FFT thread per chunk when the pool already spreads the chunks
             # over the cores; all cores when there is no pool.
             workers = 1 if self._pool else -1
-            self._fft = lambda a: scipy_fft(a, N_FFT, axis=0, workers=workers)
+            self._fft = lambda a: scipy_fft(a, n_fft, axis=0, workers=workers)
 
         f = 3.0e8 / np.asarray(wl, dtype=np.float64)
         self.flip = bool(f[0] > f[-1])
@@ -263,7 +436,7 @@ class Reconstructor:
         self._H01 = col(-2 * t**3 + 3 * t**2)
         self._H10 = col((t**3 - 2 * t**2 + t) * h[idx])
         self._H11 = col((t**3 - t**2) * h[idx])
-        self._window = xp.asarray(gaussian_window(NUM_K, GAUSS_STD_ALPHA))[:, None]
+        self._window = xp.asarray(gaussian_window(self.k, GAUSS_STD_ALPHA))[:, None]
         self._butter = butter(BUTTER_N, BUTTER_CUTOFF, btype="low")
 
     def _by_columns(self, fn, a, rows: int, dtype):
@@ -333,7 +506,10 @@ class Reconstructor:
             # Row order first: the resampling slices and gathers whole rows.
             y = xp.ascontiguousarray(cols) - dc
             return self._pchip(y[::-1, :] if self.flip else y)
-        r = self._by_columns(resample, fr, NUM_K, np.float64)
+        if fr.shape[0] != self.k:
+            raise UnusableFile(f"A frame has {fr.shape[0]} spectral samples per A-line but the "
+                               f"calibration has {self.k} wavelengths")
+        r = self._by_columns(resample, fr, self.k, np.float64)
 
         if self.subtract_background:
             # AFTER resampling, not before: PCHIP is nonlinear, so the mean of
@@ -345,7 +521,7 @@ class Reconstructor:
 
     def _shaping(self, c2: float, c3: float, window=None):
         """Dispersion kernel × apodization window, as one (K, 1) complex column."""
-        kernel = dispersion_kernel(NUM_K, c2, c3, xp=self.xp)[:, None]
+        kernel = dispersion_kernel(self.k, c2, c3, xp=self.xp)[:, None]
         if window is None:
             return kernel * self._window
         return kernel * self.xp.asarray(window, dtype=self.xp.float64)[:, None]
@@ -353,9 +529,9 @@ class Reconstructor:
     def _field(self, fr, shaping):
         # One pass: real prepared frame × (kernel × window) → complex, out of
         # place (`fr` is a cached prepared frame, reused per call).
-        # Bins 0..N_DEPTH-1 are the positive delays: the same rows the old
+        # Bins 0..n_depth-1 are the positive delays: the same rows the old
         # fftshift(...)[N/2:] selected, without shifting the whole array.
-        return self._fft(fr * shaping)[:N_DEPTH]
+        return self._fft(fr * shaping)[:self.n_depth]
 
     def _magnitude(self, fr, shaping):
         return self.xp.abs(self._field(fr, shaping))
@@ -370,10 +546,10 @@ class Reconstructor:
     def transform(self, fr, c2: float, c3: float, window=None):
         """Dispersion + window + FFT on a prepared frame → linear magnitude.
 
-        `window` (length NUM_K) replaces the Gaussian apodization.
+        `window` (one value per spectral sample) replaces the Gaussian apodization.
         """
         shaping = self._shaping(c2, c3, window)
-        return self._by_columns(lambda c: self._magnitude(c, shaping), fr, N_DEPTH, np.float64)
+        return self._by_columns(lambda c: self._magnitude(c, shaping), fr, self.n_depth, np.float64)
 
     def field(self, fr, c2: float, c3: float):
         """Dispersion + window + FFT on a prepared frame → the complex field.
@@ -382,13 +558,13 @@ class Reconstructor:
         grows with depth.
         """
         shaping = self._shaping(c2, c3)
-        return self._by_columns(lambda c: self._field(c, shaping), fr, N_DEPTH, np.complex128)
+        return self._by_columns(lambda c: self._field(c, shaping), fr, self.n_depth, np.complex128)
 
     def image(self, fr, c2: float, c3: float) -> np.ndarray:
         """Prepared frame → log10 image on the host, as written to the TIFF."""
         shaping = self._shaping(c2, c3)
         return self.to_host(self._by_columns(lambda c: self._log_image(c, shaping), fr,
-                                             N_DEPTH, np.float32))
+                                             self.n_depth, np.float32))
 
     def process(self, fringe: np.ndarray, c2: float, c3: float) -> np.ndarray:
         return self.image(self.prepare(fringe), c2, c3)
@@ -452,7 +628,7 @@ def write_stack(cube, n: int, recon: Reconstructor, c2: float, c3: float, out_ti
     """
     out_tiff = Path(out_tiff)
     out_tiff.parent.mkdir(parents=True, exist_ok=True)
-    bigtiff = n * N_DEPTH * NUM_A * 4 > 2**32 - 2**26
+    bigtiff = n * recon.n_depth * cube.shape[1] * 4 > 2**32 - 2**26
     t_start = time.perf_counter()
     written = 0
     # Exit runs bottom-up: the reader stops, the writer drains its last page,

@@ -61,6 +61,7 @@ class App:
         self.xp = None                  # the backend, chosen on the compute thread
         self.recon = None
         self.cube, self.n = None, 0
+        self.layout, self.layout_note = None, ""
         self.prepared, self.prepared_key = None, None
         self.img, self.levels = None, None
         self.zoom_at = None
@@ -96,7 +97,7 @@ class App:
         files.grid(row=0, column=0, columnspan=2, sticky="ew")
         files.columnconfigure(1, weight=1)
         rows = (("Raw file", self.raw, self.browse_raw, self.open_raw),
-                ("Calibration", self.cal, self.browse_cal, self.open_raw),
+                ("Calibration", self.cal, self.browse_cal, lambda: self.open_raw(capture_cal=False)),
                 ("Output TIFF", self.out, self.browse_out, None))
         for i, (label, var, browse, on_enter) in enumerate(rows):
             ttk.Label(files, text=label).grid(row=i, column=0, sticky="w", pady=2)
@@ -203,10 +204,11 @@ class App:
 
     def browse_cal(self):
         path = filedialog.askopenfilename(title="Wavelength calibration", initialdir=str(HERE),
-                                          filetypes=[("MATLAB file", "*.mat"), ("All files", "*.*")])
+                                          filetypes=[("Calibration", "*.mat *.csv *.txt"),
+                                                     ("All files", "*.*")])
         if path:
             self.cal.set(path)
-            self.open_raw()
+            self.open_raw(capture_cal=False)
 
     def browse_out(self):
         path = filedialog.asksaveasfilename(title="Output TIFF", initialdir=self.start_folder(),
@@ -215,32 +217,66 @@ class App:
         if path:
             self.out.set(path)
 
-    def open_raw(self):
-        """Open the raw file with the calibration, then auto-tune on its middle frame."""
+    def open_raw(self, capture_cal: bool = True):
+        """Open the raw file with the calibration, then auto-tune on its middle frame.
+
+        The raw file's layout comes from the JSON the acquisition engine saved
+        beside it, when there is one. With capture_cal, the calibration that
+        JSON names replaces the one in the box, if that file exists here; a
+        calibration chosen by hand afterwards (capture_cal False) is kept.
+        """
         if self.writing or self.xp is None:
             return
-        raw, cal = Path(self.raw.get().strip()), Path(self.cal.get().strip())
+        raw = Path(self.raw.get().strip())
         if not raw.is_file():
             self.status.set("The raw file was not found.")
             return
+        try:
+            layout = R.read_layout(raw)
+        except R.UnusableFile as e:
+            self.failed(e)
+            return
+        if capture_cal and layout.calibration is not None:
+            self.cal.set(str(layout.calibration))
+        cal = Path(self.cal.get().strip())
         if not cal.is_file():
             self.status.set("The calibration file was not found.")
             return
         self.status.set("Opening %s…" % raw.name)
 
         def work():
-            cube, n = R.open_cube(raw, R.NUM_K, R.NUM_A)
-            return cube, n, R.Reconstructor(R.load_wavelength(cal), self.xp)
+            cube, n = R.open_cube(raw, layout)
+            wl = R.load_wavelength(cal)
+            if wl.size != layout.spectral:
+                raise R.UnusableFile("%s has %d wavelengths, but the capture has %d spectral samples "
+                                     "per A-line. Choose the calibration it was taken with."
+                                     % (cal.name, wl.size, layout.spectral))
+            return cube, n, R.Reconstructor(wl, self.xp)
 
         def done(result):
             self.cube, self.n, self.recon = result
+            self.layout = layout
             self.prepared_key = self.levels = self.zoom_at = None
             self.sliders[0][0].configure(to=self.n)
             self.sliders[0][1].configure(to=self.n)
             self.out.set(str(raw.parent / "oct_output" / (raw.stem + ".tiff")))
+            self.layout_note = self.describe_layout(layout, cal)
             self.frame.set(self.n // 2 + 1)
             self.auto_tune()
         self.run(work, done)
+
+    def describe_layout(self, layout, cal) -> str:
+        """One line on where the dimensions came from, for the status bar."""
+        size = "%d spectral × %d A-lines × %d frames" % (layout.spectral, layout.a_lines, self.n)
+        if layout.sidecar is None:
+            return "%s (fixed format, no capture JSON found)" % size
+        note = "%s from %s" % (size, layout.sidecar.name)
+        if layout.frames is not None and self.n < layout.frames:
+            note += " — only %d of the %d frames it describes are in the file" % (self.n, layout.frames)
+        if layout.metadata.get("calibration_path") and layout.calibration is None:
+            note += " — its calibration %s is not on this machine, using %s" % (
+                Path(layout.metadata["calibration_path"]).name, cal.name)
+        return note
 
     # ── the preview ─────────────────────────────────────────────────────
     def values(self):
@@ -333,7 +369,8 @@ class App:
             self.set_controls(True)
             self.c2.set(round(found[0], 1))
             self.c3.set(round(found[1], 1))
-            self.status.set("Auto-tuned: C2 %+.1f, C3 %+.1f. Check the image and adjust if needed, then write the stack." % found)
+            self.status.set("Auto-tuned: C2 %+.1f, C3 %+.1f. Check the image and adjust if needed, "
+                            "then write the stack.   ·   %s" % (found[0], found[1], self.layout_note))
             self.request_preview()
         self.run(work, done)
 
@@ -352,7 +389,10 @@ class App:
         cube, n, recon = self.cube, self.n, self.recon
         # Read here, not on the compute thread: Tk's variables belong to the window's thread.
         settings = {"raw_file": self.raw.get().strip(), "calibration": self.cal.get().strip(),
-                    "dispersion": [c2, c3], "subtract_background": background, "frames": n}
+                    "dispersion": [c2, c3], "subtract_background": background, "frames": n,
+                    "spectral_samples_per_a_line": self.layout.spectral,
+                    "a_lines_per_b_scan": self.layout.a_lines,
+                    "capture_json": str(self.layout.sidecar) if self.layout.sidecar else None}
         self.writing, self.progress, self.zoom_at = True, None, None
         self.stop.clear()
         self.set_controls(False)

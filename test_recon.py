@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     frames = rng.integers(0, 4096, (R.NUM_K, R.NUM_A, 3)).astype(np.uint16)
     (tmp / "tiny.raw").write_bytes(frames.tobytes(order="F"))
-    cube, n = R.open_cube(tmp / "tiny.raw", R.NUM_K, R.NUM_A)
+    cube, n = R.open_cube(tmp / "tiny.raw")
     seen = []
     written, _ = R.write_stack(cube, n, rec, 12.5, -3.0, tmp / "out" / "tiny.tiff",
                                progress=lambda i, im: seen.append(i))
@@ -77,10 +77,56 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a stop ends the run before the next frame", written == 0)
     (tmp / "bad.raw").write_bytes(b"\0" * 1000)
     try:
-        R.open_cube(tmp / "bad.raw", R.NUM_K, R.NUM_A); refused = False
+        R.open_cube(tmp / "bad.raw"); refused = False
     except R.UnusableFile:
         refused = True
     check("a file that is not whole frames is refused in plain words", refused)
     del cube
+
+    # A capture with the oct-engine JSON beside it (the fields it writes),
+    # 64 active A-lines, lead-in and flyback saved, 5 B-scans described but
+    # only 4 and a half in the file (a stopped acquisition).
+    import json
+    meta = {"format": "oct-engine-raw-capture", "format_version": 1,
+            "raw_filename": "cap.raw", "volumes": 1, "y_steps_per_volume": 5, "b_scans_per_y_step": 1,
+            "b_scans_per_volume": 5, "total_b_scans": 5, "spectral_samples_per_a_line": R.NUM_K,
+            "active_a_lines_per_b_scan": 64, "lead_in_samples": 3, "flyback_a_lines": 5,
+            "physical_a_lines_per_camera_frame": 72, "saved_lead_in": True, "saved_flyback": True,
+            "raw_storage_type": "uint16", "camera_bit_depth": 10, "dispersion_c2": 40,
+            "dispersion_c3": 0, "calibration_path": "/nowhere/CCv2.csv",
+            "layout": "volume, b_scan, active_a_line, spectral_sample"}
+    full = rng.integers(0, 1024, (R.NUM_K, 72, 5)).astype(np.uint16)
+    (tmp / "cap.raw").write_bytes(full.tobytes(order="F")[: full.nbytes * 9 // 10])
+    (tmp / "capture_meta.json").write_text(json.dumps(meta))      # found by raw_filename
+    layout = R.read_layout(tmp / "cap.raw")
+    check("the capture JSON beside a raw file is found and read",
+          layout.sidecar == tmp / "capture_meta.json" and layout.spectral == R.NUM_K
+          and layout.a_lines == 64 and layout.stored_a_lines == 72 and layout.first_a_line == 3,
+          f"{layout}")
+    check("a calibration the JSON names that is not here is not used", layout.calibration is None)
+    cube, n = R.open_cube(tmp / "cap.raw", layout)
+    check("a stopped capture gives the whole frames it holds", n == 4 and cube.shape == (R.NUM_K, 64, 4),
+          f"{n} frames, {cube.shape}")
+    check("lead-in and flyback A-lines are cut off", np.array_equal(R.load_frame(cube, 2), full[:, 3:67, 2]))
+    img = rec.process(R.load_frame(cube, 2), 0.0, 0.0)
+    check("a frame of the capture's size reconstructs", img.shape == (R.N_DEPTH, 64))
+    del cube
+
+    (tmp / "cap.json").write_text(json.dumps(dict(meta, layout="volume, b_scan, spectral_sample, active_a_line")))
+    try:
+        R.read_layout(tmp / "cap.raw"); refused = False      # <stem>.json wins over the scan
+    except R.UnusableFile:
+        refused = True
+    check("a layout this reader cannot handle is refused", refused)
+
+    # A CSV calibration: a header, an index column, wavelengths in nm.
+    (tmp / "cal.csv").write_text("pixel,wavelength_nm\n" +
+                                 "".join(f"{i},{w * 1e9:.6f}\n" for i, w in enumerate(wl)))
+    got = R.load_wavelength(tmp / "cal.csv")
+    check("a CSV calibration reads as the same wavelengths", got.shape == wl.shape and
+          np.allclose(got, wl, rtol=0, atol=1e-14), f"{np.abs(got - wl).max():.1e} m")
+    small = R.Reconstructor(np.linspace(800e-9, 880e-9, 1024), np, threads=1)
+    out = small.process(rng.integers(0, 1024, (1024, 32)).astype(np.uint16), 0.0, 0.0)
+    check("a 1024-sample calibration gives a 512-deep image", out.shape == (512, 32))
 
 print(f"\n{passed}/{passed} passed")
