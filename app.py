@@ -72,6 +72,7 @@ class App:
         self._photo = None
 
         self.raw = tk.StringVar()
+        self.meta = tk.StringVar()               # the capture JSON: found beside the raw file, or chosen
         self.cal = tk.StringVar(value=str(HERE / R.LAMBDA_CAL_FILE))
         self.out = tk.StringVar()
         self.frame = tk.IntVar(value=1)          # 1-based, as shown and as TIFF pages are counted
@@ -96,7 +97,8 @@ class App:
         files = ttk.Frame(root, padding=(10, 10, 10, 4))
         files.grid(row=0, column=0, columnspan=2, sticky="ew")
         files.columnconfigure(1, weight=1)
-        rows = (("Raw file", self.raw, self.browse_raw, self.open_raw),
+        rows = (("Raw file", self.raw, self.browse_raw, self.new_raw),
+                ("Capture JSON", self.meta, self.browse_meta, self.open_raw),
                 ("Calibration", self.cal, self.browse_cal, lambda: self.open_raw(capture_cal=False)),
                 ("Output TIFF", self.out, self.browse_out, None))
         for i, (label, var, browse, on_enter) in enumerate(rows):
@@ -200,6 +202,18 @@ class App:
                                           filetypes=[("Raw OCT data", "*.raw"), ("All files", "*.*")])
         if path:
             self.raw.set(path)
+            self.new_raw()
+
+    def new_raw(self):
+        """A different raw file: look for its own capture JSON again."""
+        self.meta.set("")
+        self.open_raw()
+
+    def browse_meta(self):
+        path = filedialog.askopenfilename(title="Capture JSON", initialdir=self.start_folder(),
+                                          filetypes=[("Capture JSON", "*.json *.txt"), ("All files", "*.*")])
+        if path:
+            self.meta.set(path)
             self.open_raw()
 
     def browse_cal(self):
@@ -231,11 +245,26 @@ class App:
         if not raw.is_file():
             self.status.set("The raw file was not found.")
             return
+        meta = self.meta.get().strip()
+        if not meta:
+            found = R.find_sidecar(raw)
+            meta = str(found) if found else ""
+            self.meta.set(meta)
+        if meta and not Path(meta).is_file():
+            self.status.set("The capture JSON was not found.")
+            return
         try:
-            layout = R.read_layout(raw)
+            layout = R.read_layout(raw, meta or None)
         except R.UnusableFile as e:
             self.failed(e)
             return
+        if layout.sidecar is None:
+            messagebox.showwarning(
+                "OCT Stack",
+                "No capture JSON was found beside %s.\n\nIt will be read as the old fixed format "
+                "(%d spectral samples × %d A-lines per frame). If the capture has a different size "
+                "the preview will look wrong, for example two B-scans side by side.\n\n"
+                "Choose its JSON with Capture JSON → Browse…" % (raw.name, R.NUM_K, R.NUM_A))
         if capture_cal and layout.calibration is not None:
             self.cal.set(str(layout.calibration))
         cal = Path(self.cal.get().strip())
@@ -270,7 +299,7 @@ class App:
         size = "%d spectral × %d A-lines × %d frames" % (layout.spectral, layout.a_lines, self.n)
         if layout.sidecar is None:
             return "%s (fixed format, no capture JSON found)" % size
-        note = "%s from %s" % (size, layout.sidecar.name)
+        note = "%s, %s, from %s" % (size, layout.dtype, layout.sidecar.name)
         if layout.frames is not None and self.n < layout.frames:
             note += " — only %d of the %d frames it describes are in the file" % (self.n, layout.frames)
         if layout.metadata.get("calibration_path") and layout.calibration is None:

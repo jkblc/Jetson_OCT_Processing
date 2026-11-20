@@ -82,9 +82,12 @@ Add `cupy-cuda12x` (or the package for your CUDA) to use an NVIDIA GPU.
 
 ## The raw file's layout
 
-The app reads the JSON that oct-engine saves beside each capture
-(`<name>.json`, `<name>.raw.json`, or any JSON in the folder whose
-`raw_filename` names the raw file) and takes from it:
+The app reads the JSON that oct-engine saves beside each capture and shows it
+in the **Capture JSON** box. It looks for `<name>.json`, `<name>.raw.json`,
+`<name>_meta.json`, then any `.json` or `.txt` in the folder whose
+`raw_filename` names the raw file; **Browse…** chooses one by hand. A file
+missing its closing brace (as oct-engine has been seen to save it) is still
+read. If none is found the app says so before falling back. It takes from it:
 
 - the spectral samples per A-line, the active A-lines per B-scan, and the
   number of B-scans (`total_b_scans`)

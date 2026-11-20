@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -212,19 +213,56 @@ class RawLayout:
         return Path(p) if p and Path(p).is_file() else None
 
 
+def parse_sidecar(text: str) -> dict:
+    """The capture JSON's fields, read leniently.
+
+    oct-engine has been seen to save the file without its closing brace; a
+    missing opening or closing brace and trailing commas are therefore
+    tolerated. Anything else that is not JSON raises ValueError.
+    """
+    try:
+        meta = json.loads(text)
+    except ValueError:
+        body = text.strip().lstrip("﻿").strip()
+        body = body[1:] if body.startswith("{") else body
+        body = body[:-1] if body.endswith("}") else body
+        body = re.sub(r",\s*(?=[}\]])", "", body.strip().rstrip(","))
+        meta = json.loads("{" + body + "}")
+    if not isinstance(meta, dict):
+        raise ValueError("it is not a JSON object")
+    return meta
+
+
+def load_sidecar(path: str | Path) -> dict:
+    """The fields of a capture JSON file, or UnusableFile in plain words."""
+    path = Path(path)
+    try:
+        return parse_sidecar(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except OSError as e:
+        raise UnusableFile(f"{path.name} could not be opened: {e}") from None
+    except ValueError as e:
+        raise UnusableFile(f"{path.name} could not be read as a capture JSON: {e}") from None
+
+
 def find_sidecar(raw: str | Path) -> Optional[Path]:
-    """The JSON saved beside `raw`: <stem>.json or <name>.json, or any JSON in
-    the folder whose raw_filename names it."""
+    """The capture JSON saved beside `raw`.
+
+    Tried in order: <stem>.json, <name>.json, <stem>_meta(data).json, then any
+    .json or .txt in the folder that names the raw file in raw_filename.
+    """
     raw = Path(raw)
-    for candidate in (raw.with_suffix(".json"), raw.with_name(raw.name + ".json")):
+    for candidate in (raw.with_suffix(".json"), raw.with_name(raw.name + ".json"),
+                      raw.with_name(raw.stem + "_meta.json"), raw.with_name(raw.stem + "_metadata.json")):
         if candidate.is_file():
             return candidate
-    for candidate in sorted(raw.parent.glob("*.json")):
+    for candidate in sorted([*raw.parent.glob("*.json"), *raw.parent.glob("*.txt")]):
         try:
-            meta = json.loads(candidate.read_text(encoding="utf-8"))
+            if candidate.stat().st_size > 1 << 20:
+                continue
+            meta = parse_sidecar(candidate.read_text(encoding="utf-8-sig", errors="replace"))
         except (OSError, ValueError):
             continue
-        if isinstance(meta, dict) and meta.get("raw_filename") == raw.name:
+        if Path(str(meta.get("raw_filename", ""))).name == raw.name:
             return candidate
     return None
 
@@ -275,18 +313,13 @@ def layout_from_metadata(meta: dict, sidecar: Optional[Path] = None) -> RawLayou
                      sidecar=sidecar, metadata=dict(meta))
 
 
-def read_layout(raw: str | Path) -> RawLayout:
-    """The layout of `raw`: from its JSON sidecar when there is one, else the default."""
-    sidecar = find_sidecar(raw)
+def read_layout(raw: str | Path, sidecar: str | Path | None = None) -> RawLayout:
+    """The layout of `raw`: from `sidecar` when given, else from the capture
+    JSON found beside it, else the old fixed format."""
+    sidecar = Path(sidecar) if sidecar else find_sidecar(raw)
     if sidecar is None:
         return RawLayout()
-    try:
-        meta = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise UnusableFile(f"{sidecar.name} could not be read as JSON: {e}") from None
-    if not isinstance(meta, dict):
-        raise UnusableFile(f"{sidecar.name} is not a JSON object")
-    return layout_from_metadata(meta, sidecar)
+    return layout_from_metadata(load_sidecar(sidecar), sidecar)
 
 
 def open_cube(path: str | Path, layout: RawLayout = RawLayout()) -> Tuple[np.ndarray, int]:

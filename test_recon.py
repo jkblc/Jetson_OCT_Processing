@@ -119,6 +119,62 @@ with tempfile.TemporaryDirectory() as tmp:
         refused = True
     check("a layout this reader cannot handle is refused", refused)
 
+    # The JSON exactly as oct-engine saved it for oct_capture_20230315_172209
+    # (from a photo of the file): no closing brace, so not strict JSON. Saved
+    # under a name the raw file's own does not predict, it has to be found by
+    # its raw_filename. The raw file holds 3 B-scans of 1024 A-lines; read as
+    # the old 2048-wide format it would show two B-scans side by side.
+    engine_json = """{
+  "format": "oct-engine-raw-capture",
+  "format_version": 1,
+  "timestamp": "2023-03-15T17:22:09Z",
+  "raw_filename": "oct_capture_20230315_172209.raw",
+  "volumes": 1,
+  "y_steps_per_volume": 1024,
+  "b_scans_per_y_step": 1,
+  "b_scans_per_volume": 1024,
+  "total_b_scans": 1024,
+  "spectral_samples_per_a_line": 2048,
+  "active_a_lines_per_b_scan": 1024,
+  "lead_in_samples": 100,
+  "flyback_a_lines": 150,
+  "physical_a_lines_per_camera_frame": 1274,
+  "saved_lead_in": false,
+  "saved_flyback": false,
+  "raw_storage_type": "uint16",
+  "camera_bit_depth": 10,
+  "camera_a_line_rate_hz": null,
+  "x_min_volts": -1.2,
+  "x_max_volts": 1.2,
+  "y_amplitude_volts": 1,
+  "x_offset_volts": 0,
+  "y_offset_volts": 0,
+  "dispersion_c2": 40,
+  "dispersion_c3": 0,
+  "calibration_path": "/home/octlab/oct-engine/calibration/CCv2.csv",
+  "engine_name": "oct-engine",
+  "engine_version": "0.1.0",
+  "first_frame_id": 1025,
+  "layout": "volume, b_scan, active_a_line, spectral_sample"
+"""
+    eng = tmp / "engine"
+    eng.mkdir()
+    bscans = rng.integers(0, 1024, (2048, 1024, 3)).astype(np.uint16)
+    (eng / "oct_capture_20230315_172209.raw").write_bytes(bscans.tobytes(order="F"))
+    (eng / "capture_settings.json").write_text(engine_json)
+    layout = R.read_layout(eng / "oct_capture_20230315_172209.raw")
+    check("oct-engine's JSON, missing its closing brace, is found and read",
+          layout.sidecar == eng / "capture_settings.json" and (layout.spectral, layout.a_lines,
+          layout.stored_a_lines, layout.frames, layout.dtype) == (2048, 1024, 1024, 1024, "uint16"),
+          f"{layout}")
+    cube, n = R.open_cube(eng / "oct_capture_20230315_172209.raw", layout)
+    check("its raw file reads as 1024-A-line B-scans, one per frame",
+          n == 3 and cube.shape == (2048, 1024, 3) and np.array_equal(R.load_frame(cube, 1), bscans[:, :, 1]),
+          f"{n} frames of {cube.shape[:2]}")
+    del cube
+    check("a JSON chosen by hand is used", R.read_layout(eng / "oct_capture_20230315_172209.raw",
+                                                         eng / "capture_settings.json").a_lines == 1024)
+
     # A CSV calibration: a header, an index column, wavelengths in nm.
     (tmp / "cal.csv").write_text("pixel,wavelength_nm\n" +
                                  "".join(f"{i},{w * 1e9:.6f}\n" for i, w in enumerate(wl)))
