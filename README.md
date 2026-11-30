@@ -33,8 +33,9 @@ Output, by default beside the raw file:
 A-line (fixed-pattern stripes and the haze at the top of the image). Turn it
 off for a sample that is one flat layer across the whole B-scan.
 
-**Calibration** is the spectrometer's wavelength file. `Lin_loc.mat` in this
-folder is the default; browse to another to replace it.
+**Calibration** is always `Lin_loc.mat` in this folder, the spectrometer's
+wavelength file. The `calibration_path` in a capture's JSON is not used. Its
+length must match the capture's spectral samples per A-line.
 
 ## Installing on a Jetson
 
@@ -76,7 +77,7 @@ Add `cupy-cuda12x` (or the package for your CUDA) to use an NVIDIA GPU.
 | `app.py` | the window |
 | `recon.py` | the reconstruction and the stack writer; no display needed |
 | `dispersion_tuning.py` | the auto-tune search |
-| `Lin_loc.mat` | wavelength calibration, used when the capture names none that is here |
+| `Lin_loc.mat` | wavelength calibration, always used |
 | `test_recon.py` | checks on synthetic data: `python test_recon.py` |
 | `jetson/` | `jetson/install.sh` and the launcher it installs |
 
@@ -94,9 +95,6 @@ read. If none is found the app says so before falling back. It takes from it:
 - the storage type (`raw_storage_type`)
 - the lead-in and flyback A-lines, which are cut off when `saved_lead_in` or
   `saved_flyback` is true (saved order assumed: lead-in, active, flyback)
-- the calibration (`calibration_path`), when that file exists on this machine.
-  A `.csv` calibration is read by its first column of increasing or decreasing
-  wavelengths, in nm, µm or m. Its length must match the spectral samples.
 
 A file shorter than the capture its JSON describes (a stopped acquisition)
 gives the whole frames it holds. The TIFF is (spectral samples / 2) deep ×

@@ -103,7 +103,6 @@ with tempfile.TemporaryDirectory() as tmp:
           layout.sidecar == tmp / "capture_meta.json" and layout.spectral == R.NUM_K
           and layout.a_lines == 64 and layout.stored_a_lines == 72 and layout.first_a_line == 3,
           f"{layout}")
-    check("a calibration the JSON names that is not here is not used", layout.calibration is None)
     cube, n = R.open_cube(tmp / "cap.raw", layout)
     check("a stopped capture gives the whole frames it holds", n == 4 and cube.shape == (R.NUM_K, 64, 4),
           f"{n} frames, {cube.shape}")

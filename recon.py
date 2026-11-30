@@ -206,12 +206,6 @@ class RawLayout:
     sidecar: Optional[Path] = None      # the JSON this came from, if any
     metadata: dict = field(default_factory=dict, compare=False, repr=False)
 
-    @property
-    def calibration(self) -> Optional[Path]:
-        """The calibration file the capture names, when it exists here."""
-        p = self.metadata.get("calibration_path")
-        return Path(p) if p and Path(p).is_file() else None
-
 
 def parse_sidecar(text: str) -> dict:
     """The capture JSON's fields, read leniently.

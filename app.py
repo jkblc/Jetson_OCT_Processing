@@ -31,6 +31,7 @@ from PIL import Image, ImageTk
 import recon as R
 
 HERE = Path(__file__).resolve().parent
+CALIBRATION = HERE / R.LAMBDA_CAL_FILE     # always Lin_loc.mat beside this file
 PREVIEW_EVERY = 5           # while writing, show every fifth frame
 
 
@@ -73,7 +74,6 @@ class App:
 
         self.raw = tk.StringVar()
         self.meta = tk.StringVar()               # the capture JSON: found beside the raw file, or chosen
-        self.cal = tk.StringVar(value=str(HERE / R.LAMBDA_CAL_FILE))
         self.out = tk.StringVar()
         self.frame = tk.IntVar(value=1)          # 1-based, as shown and as TIFF pages are counted
         self.c2 = tk.DoubleVar(value=0.0)
@@ -99,7 +99,6 @@ class App:
         files.columnconfigure(1, weight=1)
         rows = (("Raw file", self.raw, self.browse_raw, self.new_raw),
                 ("Capture JSON", self.meta, self.browse_meta, self.open_raw),
-                ("Calibration", self.cal, self.browse_cal, lambda: self.open_raw(capture_cal=False)),
                 ("Output TIFF", self.out, self.browse_out, None))
         for i, (label, var, browse, on_enter) in enumerate(rows):
             ttk.Label(files, text=label).grid(row=i, column=0, sticky="w", pady=2)
@@ -216,14 +215,6 @@ class App:
             self.meta.set(path)
             self.open_raw()
 
-    def browse_cal(self):
-        path = filedialog.askopenfilename(title="Wavelength calibration", initialdir=str(HERE),
-                                          filetypes=[("Calibration", "*.mat *.csv *.txt"),
-                                                     ("All files", "*.*")])
-        if path:
-            self.cal.set(path)
-            self.open_raw(capture_cal=False)
-
     def browse_out(self):
         path = filedialog.asksaveasfilename(title="Output TIFF", initialdir=self.start_folder(),
                                             defaultextension=".tiff",
@@ -231,13 +222,12 @@ class App:
         if path:
             self.out.set(path)
 
-    def open_raw(self, capture_cal: bool = True):
-        """Open the raw file with the calibration, then auto-tune on its middle frame.
+    def open_raw(self):
+        """Open the raw file, then auto-tune on its middle frame.
 
         The raw file's layout comes from the JSON the acquisition engine saved
-        beside it, when there is one. With capture_cal, the calibration that
-        JSON names replaces the one in the box, if that file exists here; a
-        calibration chosen by hand afterwards (capture_cal False) is kept.
+        beside it, when there is one. The calibration is always Lin_loc.mat in
+        the app's folder; the calibration_path the JSON names is not used.
         """
         if self.writing or self.xp is None:
             return
@@ -265,11 +255,9 @@ class App:
                 "(%d spectral samples × %d A-lines per frame). If the capture has a different size "
                 "the preview will look wrong, for example two B-scans side by side.\n\n"
                 "Choose its JSON with Capture JSON → Browse…" % (raw.name, R.NUM_K, R.NUM_A))
-        if capture_cal and layout.calibration is not None:
-            self.cal.set(str(layout.calibration))
-        cal = Path(self.cal.get().strip())
+        cal = CALIBRATION
         if not cal.is_file():
-            self.status.set("The calibration file was not found.")
+            self.status.set("The calibration file %s was not found." % cal)
             return
         self.status.set("Opening %s…" % raw.name)
 
@@ -278,7 +266,7 @@ class App:
             wl = R.load_wavelength(cal)
             if wl.size != layout.spectral:
                 raise R.UnusableFile("%s has %d wavelengths, but the capture has %d spectral samples "
-                                     "per A-line. Choose the calibration it was taken with."
+                                     "per A-line."
                                      % (cal.name, wl.size, layout.spectral))
             return cube, n, R.Reconstructor(wl, self.xp)
 
@@ -289,12 +277,12 @@ class App:
             self.sliders[0][0].configure(to=self.n)
             self.sliders[0][1].configure(to=self.n)
             self.out.set(str(raw.parent / "oct_output" / (raw.stem + ".tiff")))
-            self.layout_note = self.describe_layout(layout, cal)
+            self.layout_note = self.describe_layout(layout)
             self.frame.set(self.n // 2 + 1)
             self.auto_tune()
         self.run(work, done)
 
-    def describe_layout(self, layout, cal) -> str:
+    def describe_layout(self, layout) -> str:
         """One line on where the dimensions came from, for the status bar."""
         size = "%d spectral × %d A-lines × %d frames" % (layout.spectral, layout.a_lines, self.n)
         if layout.sidecar is None:
@@ -302,9 +290,6 @@ class App:
         note = "%s, %s, from %s" % (size, layout.dtype, layout.sidecar.name)
         if layout.frames is not None and self.n < layout.frames:
             note += " — only %d of the %d frames it describes are in the file" % (self.n, layout.frames)
-        if layout.metadata.get("calibration_path") and layout.calibration is None:
-            note += " — its calibration %s is not on this machine, using %s" % (
-                Path(layout.metadata["calibration_path"]).name, cal.name)
         return note
 
     # ── the preview ─────────────────────────────────────────────────────
@@ -417,7 +402,7 @@ class App:
             return
         cube, n, recon = self.cube, self.n, self.recon
         # Read here, not on the compute thread: Tk's variables belong to the window's thread.
-        settings = {"raw_file": self.raw.get().strip(), "calibration": self.cal.get().strip(),
+        settings = {"raw_file": self.raw.get().strip(), "calibration": str(CALIBRATION),
                     "dispersion": [c2, c3], "subtract_background": background, "frames": n,
                     "spectral_samples_per_a_line": self.layout.spectral,
                     "a_lines_per_b_scan": self.layout.a_lines,
