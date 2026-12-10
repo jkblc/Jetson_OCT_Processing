@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -68,6 +69,10 @@ TUNE_A_LINE_STRIDE   : int  = 4
 # the image: it would dominate the entropy and flatten the minimum, and it
 # would set the white point.
 DC_CROP_ROWS         : int  = 8
+
+# Room left free on the output disk beyond the stack itself, so a full-size
+# write cannot fill the disk to the last byte.
+DISK_MARGIN_BYTES    : int  = 200 * 2**20
 
 # Subtract the across-A-line mean of the resampled spectrum — the part common
 # to every A-line: the DC-removal residual and any fixed-pattern ripple. It
@@ -263,8 +268,16 @@ def find_sidecar(raw: str | Path) -> Optional[Path]:
 
 def layout_from_metadata(meta: dict, sidecar: Optional[Path] = None) -> RawLayout:
     """A RawLayout from an oct-engine capture's JSON. Refuses, in plain words,
-    a JSON that is not one or describes a layout this reader does not handle."""
+    a JSON that is not one, holds a value of the wrong kind (null where a
+    number belongs, say), or describes a layout this reader does not handle."""
     name = sidecar.name if sidecar else "The capture JSON"
+    try:
+        return _layout_from_metadata(meta, sidecar, name)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise UnusableFile(f"{name} holds a value this reader cannot use: {e}") from None
+
+
+def _layout_from_metadata(meta: dict, sidecar: Optional[Path], name: str) -> RawLayout:
     if meta.get("format") != SIDECAR_FORMAT:
         raise UnusableFile(f"{name} is not an {SIDECAR_FORMAT} file (format: {meta.get('format')!r})")
     if int(meta.get("format_version", 1)) > 1:
@@ -302,8 +315,12 @@ def layout_from_metadata(meta: dict, sidecar: Optional[Path] = None) -> RawLayou
     frames = meta.get("total_b_scans")
     if frames is None and meta.get("volumes") and meta.get("b_scans_per_volume"):
         frames = int(meta["volumes"]) * int(meta["b_scans_per_volume"])
+    if frames is not None:
+        frames = int(frames)
+        if frames < 1:
+            raise UnusableFile(f"{name}: total_b_scans is {frames}")
     return RawLayout(spectral=k, a_lines=a, stored_a_lines=stored, first_a_line=lead, dtype=dtype,
-                     frames=int(frames) if frames is not None else None,
+                     frames=frames,
                      sidecar=sidecar, metadata=dict(meta))
 
 
@@ -652,15 +669,45 @@ def write_stack(cube, n: int, recon: Reconstructor, c2: float, c3: float, out_ti
     stack. BigTIFF only when a classic TIFF's 4 GB limit would be hit (~500
     frames). `progress(i, image)` is called after each frame; `stop()` true
     ends the run early. Returns (frames written, seconds).
+
+    The stack is written to `<out_tiff>.partial` and renamed to `out_tiff`
+    only once every frame is in. A run that is stopped or fails (a full disk,
+    say) deletes the partial file and leaves an existing `out_tiff` as it
+    was. Before starting, the disk must have room for the whole stack.
     """
     out_tiff = Path(out_tiff)
     out_tiff.parent.mkdir(parents=True, exist_ok=True)
-    bigtiff = n * recon.n_depth * cube.shape[1] * 4 > 2**32 - 2**26
+    stack_bytes = n * recon.n_depth * cube.shape[1] * 4
+    # A stack of the same name stays until the new one is complete, so its
+    # space does not count as free.
+    free = shutil.disk_usage(out_tiff.parent).free
+    if stack_bytes + DISK_MARGIN_BYTES > free:
+        raise UnusableFile(f"Not enough disk space for the stack: it needs {stack_bytes / 1e9:.1f} GB "
+                           f"and {free / 1e9:.1f} GB is free on the disk holding {out_tiff.parent}")
+    bigtiff = stack_bytes > 2**32 - 2**26
+    partial = out_tiff.with_name(out_tiff.name + ".partial")
     t_start = time.perf_counter()
+    written = 0
+    try:
+        written = _write_pages(cube, n, recon, c2, c3, partial, bigtiff, progress, stop)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    if written < n:
+        partial.unlink(missing_ok=True)
+    else:
+        os.replace(partial, out_tiff)
+    return written, time.perf_counter() - t_start
+
+
+def _write_pages(cube, n, recon, c2, c3, path, bigtiff, progress, stop) -> int:
+    """The pipeline of write_stack, into `path`. Returns the frames written."""
     written = 0
     # Exit runs bottom-up: the reader stops, the writer drains its last page,
     # and only then is the TIFF closed — also when something fails midway.
-    with tifffile.TiffWriter(out_tiff, bigtiff=bigtiff) as tiff,          ThreadPoolExecutor(1, thread_name_prefix="tiff") as writer,          ThreadPoolExecutor(1, thread_name_prefix="read") as reader:
+    with tifffile.TiffWriter(path, bigtiff=bigtiff) as tiff, \
+            ThreadPoolExecutor(1, thread_name_prefix="tiff") as writer, \
+            ThreadPoolExecutor(1, thread_name_prefix="read") as reader:
         next_frame = reader.submit(load_frame, cube, 0)
         pending = None
         for idx in range(n):
@@ -678,4 +725,4 @@ def write_stack(cube, n: int, recon: Reconstructor, c2: float, c3: float, out_ti
                 progress(idx, image)
         if pending is not None:
             pending.result()
-    return written, time.perf_counter() - t_start
+    return written

@@ -20,7 +20,10 @@ python app.py                 # or: python app.py path/to/scan.raw
    are real.
 3. **Write TIFF stack.** Every frame is written with the values shown. The
    preview follows every fifth frame as it is written. **Stop** ends the run
-   and keeps nothing.
+   and keeps nothing. The stack is written to `<name>.tiff.partial` and
+   renamed only when complete, so a stopped or failed run (a full disk, say)
+   leaves any earlier stack of the same name as it was. Writing does not
+   start unless the disk has room for the whole stack.
 
 Output, by default beside the raw file:
 

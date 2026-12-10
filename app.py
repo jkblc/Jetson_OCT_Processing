@@ -63,6 +63,7 @@ class App:
         self.recon = None
         self.cube, self.n = None, 0
         self.layout, self.layout_note = None, ""
+        self.loaded_raw = None          # the raw file the cube was opened from
         self.prepared, self.prepared_key = None, None
         self.img, self.levels = None, None
         self.zoom_at = None
@@ -260,6 +261,10 @@ class App:
             self.status.set("The calibration file %s was not found." % cal)
             return
         self.status.set("Opening %s…" % raw.name)
+        # Nothing is loaded until this file is: if opening it fails, the file
+        # shown before cannot be written under this one's name.
+        self.cube = self.recon = self.layout = self.loaded_raw = None
+        self.n = 0
 
         def work():
             cube, n = R.open_cube(raw, layout)
@@ -272,7 +277,7 @@ class App:
 
         def done(result):
             self.cube, self.n, self.recon = result
-            self.layout = layout
+            self.layout, self.loaded_raw = layout, raw
             self.prepared_key = self.levels = self.zoom_at = None
             self.sliders[0][0].configure(to=self.n)
             self.sliders[0][1].configure(to=self.n)
@@ -402,7 +407,13 @@ class App:
             return
         cube, n, recon = self.cube, self.n, self.recon
         # Read here, not on the compute thread: Tk's variables belong to the window's thread.
-        settings = {"raw_file": self.raw.get().strip(), "calibration": str(CALIBRATION),
+        if Path(self.raw.get().strip()) != self.loaded_raw:
+            messagebox.showerror("OCT Stack", "The Raw file box names %s, but %s is the file loaded. "
+                                 "Press Enter in the box to open it, or put back the loaded file's path."
+                                 % (Path(self.raw.get().strip()).name, self.loaded_raw.name))
+            return
+        # The file actually loaded, not whatever the box says now.
+        settings = {"raw_file": str(self.loaded_raw), "calibration": str(CALIBRATION),
                     "dispersion": [c2, c3], "subtract_background": background, "frames": n,
                     "spectral_samples_per_a_line": self.layout.spectral,
                     "a_lines_per_b_scan": self.layout.a_lines,
@@ -420,10 +431,9 @@ class App:
         def work():
             recon.subtract_background = background
             self.prepared_key = None            # the preview's frame is no longer the one prepared
+            # A stopped or failed run leaves no half stack and keeps any old one.
             written, seconds = R.write_stack(cube, n, recon, c2, c3, out, note, self.stop.is_set)
-            if written < n:
-                out.unlink()                    # a stopped run leaves no half stack behind
-            else:
+            if written == n:
                 out.with_name(out.stem + "_settings.json").write_text(json.dumps(settings, indent=2))
             return written, seconds
 
@@ -431,7 +441,8 @@ class App:
             written, seconds = result
             self.write_ended()
             if written < n:
-                self.status.set("Stopped after %d of %d frames. Nothing was kept." % (written, n))
+                self.status.set("Stopped after %d of %d frames. Nothing new was kept; any "
+                                "earlier %s was left as it was." % (written, n, out.name))
             else:
                 self.bar.configure(value=n)
                 self.status.set("Done: %d frames in %.1f s (%.0f ms per frame). Saved %s"

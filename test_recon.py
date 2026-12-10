@@ -75,6 +75,38 @@ with tempfile.TemporaryDirectory() as tmp:
           np.array_equal(stack[1], rec.process(np.ascontiguousarray(frames[:, :, 1]), 12.5, -3.0)))
     written, _ = R.write_stack(cube, n, rec, 12.5, -3.0, tmp / "out" / "stopped.tiff", stop=lambda: True)
     check("a stop ends the run before the next frame", written == 0)
+    check("a stopped run leaves no file behind",
+          not any((tmp / "out").glob("stopped.tiff*")), f"{sorted(p.name for p in (tmp / 'out').iterdir())}")
+
+    # Replacing a stack: stopped halfway, or failing halfway, the old one stays.
+    good = tmp / "out" / "tiny.tiff"
+    before = good.read_bytes()
+    calls = []
+    written, _ = R.write_stack(cube, n, rec, 0.0, 0.0, good, stop=lambda: len(calls) > 1,
+                               progress=lambda i, im: calls.append(i))
+    check("a stack stopped while replacing another leaves the old one as it was",
+          written == 2 and good.read_bytes() == before and not (tmp / "out" / "tiny.tiff.partial").exists())
+
+    def fail_on_second(i, im):
+        if i == 1:
+            raise OSError("No space left on device")
+    try:
+        R.write_stack(cube, n, rec, 0.0, 0.0, good, progress=fail_on_second); raised = False
+    except OSError:
+        raised = True
+    check("a write that fails midway raises, keeps the old stack and leaves no partial file",
+          raised and good.read_bytes() == before and not (tmp / "out" / "tiny.tiff.partial").exists())
+
+    margin = R.DISK_MARGIN_BYTES
+    R.DISK_MARGIN_BYTES = 1 << 62                       # pretend the disk is too small
+    try:
+        R.write_stack(cube, n, rec, 0.0, 0.0, tmp / "out" / "big.tiff"); refused = False
+    except R.UnusableFile as e:
+        refused = "disk space" in str(e)
+    finally:
+        R.DISK_MARGIN_BYTES = margin
+    check("a stack the disk has no room for is refused before writing",
+          refused and not any((tmp / "out").glob("big.tiff*")))
     (tmp / "bad.raw").write_bytes(b"\0" * 1000)
     try:
         R.open_cube(tmp / "bad.raw"); refused = False
@@ -117,6 +149,18 @@ with tempfile.TemporaryDirectory() as tmp:
     except R.UnusableFile:
         refused = True
     check("a layout this reader cannot handle is refused", refused)
+
+    bad_values = []
+    for key, value in (("format_version", None), ("total_b_scans", "many"), ("total_b_scans", 0),
+                       ("physical_a_lines_per_camera_frame", "n/a"),("active_a_lines_per_b_scan", [1024])):
+        try:
+            R.layout_from_metadata(dict(meta, **{key: value}))
+            bad_values.append(f"{key}={value!r} accepted")
+        except R.UnusableFile:
+            pass
+        except Exception as e:                          # noqa: BLE001 - the failure under test
+            bad_values.append(f"{key}={value!r} raised {type(e).__name__}")
+    check("a JSON value of the wrong kind is refused in plain words", not bad_values, "; ".join(bad_values))
 
     # The JSON exactly as oct-engine saved it for oct_capture_20230315_172209
     # (from a photo of the file): no closing brace, so not strict JSON. Saved
